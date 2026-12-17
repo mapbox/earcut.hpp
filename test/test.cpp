@@ -8,6 +8,10 @@
 #include <mapbox/earcut.hpp>
 #include <sstream>
 
+#ifndef _WIN32
+#include <pthread.h>
+#endif
+
 #include "fixtures/geometries.hpp"
 #include "fixtures/mvt_fixture.hpp"
 
@@ -124,19 +128,41 @@ TEST(EarcutBasicTest, LargeConvexPolygon) {
 }
 
 // a rectangle with k small triangular holes, each one step right and down from the previous; every
-// hole adds a level of nested splits, which are now queued instead of recursed into
-TEST(EarcutBasicTest, NestedSplits) {
+// hole adds a level of nested splits (545 here). Runs on a thread with a 64 KB stack, which recursive
+// splitting overflows at any optimization level, sanitizers included; queued splits use almost none.
+TEST(EarcutBasicTest, NestedSplitsDoNotOverflowSmallStack) {
     const int k = 600;
     using Point = std::pair<double, double>;
-    mapbox::fixtures::Polygon<Point> polygon{{{-1, -k}, {2 * k + 1, -k}, {2 * k + 1, 7}, {-1, 7}}};
-    std::vector<Point> verts(polygon[0].begin(), polygon[0].end());
+    struct Job {
+        mapbox::fixtures::Polygon<Point> polygon;
+        std::vector<uint32_t> indices;
+    } job;
+    job.polygon = {{{-1, -k}, {2 * k + 1, -k}, {2 * k + 1, 7}, {-1, 7}}};
+    std::vector<Point> verts(job.polygon[0].begin(), job.polygon[0].end());
     for (int i = 0; i < k; i++) {
-        polygon.push_back({{1 + 2 * i, -i}, {2 * i, 6 - i}, {2 + 2 * i, 6 - i}});
-        verts.insert(verts.end(), polygon.back().begin(), polygon.back().end());
+        job.polygon.push_back({{1 + 2 * i, -i}, {2 * i, 6 - i}, {2 + 2 * i, 6 - i}});
+        verts.insert(verts.end(), job.polygon.back().begin(), job.polygon.back().end());
     }
-    const auto indices = mapbox::earcut<uint32_t>(polygon);
-    EXPECT_EQ(indices.size() / 3, 3002u);
-    EXPECT_EQ(trianglesArea(verts, indices), polygonArea(polygon));
+
+#ifdef _WIN32
+    job.indices = mapbox::earcut<uint32_t>(job.polygon);
+#else
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 64 * 1024);
+    pthread_t thread;
+    auto run = [](void* arg) -> void* {
+        auto* j = static_cast<Job*>(arg);
+        j->indices = mapbox::earcut<uint32_t>(j->polygon);
+        return nullptr;
+    };
+    ASSERT_EQ(pthread_create(&thread, &attr, run, &job), 0);
+    pthread_join(thread, nullptr);
+    pthread_attr_destroy(&attr);
+#endif
+
+    EXPECT_EQ(job.indices.size() / 3, 3002u);
+    EXPECT_EQ(trianglesArea(verts, job.indices), polygonArea(job.polygon));
 }
 
 // The old codegen picked short/int/double per fixture to exercise the templates for integer
