@@ -34,7 +34,7 @@ if (EARCUT_BUILD_TESTS OR EARCUT_BUILD_BENCH OR EARCUT_BUILD_VIZ)
 # fetched here and pinned by tag (kept in lockstep with the port — bump on version updates).
 FetchContent_Declare(earcut_js
     GIT_REPOSITORY https://github.com/mapbox/earcut.git
-    GIT_TAG v3.2.4
+    GIT_TAG v3.2.5
     GIT_SHALLOW TRUE)
 FetchContent_MakeAvailable(earcut_js)
 

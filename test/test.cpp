@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cmath>
 #include <iomanip>
 #include <locale>
 #include <map>
@@ -97,6 +98,45 @@ TEST(EarcutBasicTest, CollinearPolygon) {
     EarcutTesselator<double, decltype(polygon)> tesselator(polygon);
     tesselator.run();
     EXPECT_TRUE(tesselator.indices().empty()) << "collinear polygon should produce no triangles";
+}
+
+TEST(EarcutBasicTest, SkipsEmptyRings) {
+    using Polygon = mapbox::fixtures::Polygon<std::pair<double, double>>;
+    const Polygon withEmpty{{{0, 0}, {10, 0}, {10, 10}, {0, 10}}, {{2, 2}, {4, 2}, {3, 4}}, {}};
+    const Polygon withoutEmpty{{{0, 0}, {10, 0}, {10, 10}, {0, 10}}, {{2, 2}, {4, 2}, {3, 4}}};
+    EXPECT_EQ(mapbox::earcut<uint32_t>(withEmpty), mapbox::earcut<uint32_t>(withoutEmpty));
+}
+
+// a strictly convex ring skips the point checks of ear slicing; with them, each hashed check of its
+// fan of long triangles scans a large part of the ring, and this takes seconds instead of milliseconds
+TEST(EarcutBasicTest, LargeConvexPolygon) {
+    const std::size_t n = 100000;
+    const double pi = std::acos(-1.0);
+    mapbox::fixtures::Polygon<std::pair<double, double>> polygon(1);
+    for (std::size_t i = 0; i < n; i++) {
+        const double a = 2 * pi * double(i) / double(n);
+        polygon[0].emplace_back(std::cos(a), std::sin(a));
+    }
+    const auto indices = mapbox::earcut<uint32_t>(polygon);
+    EXPECT_EQ(indices.size() / 3, n - 2);
+    const double expectedArea = polygonArea(polygon);
+    EXPECT_LT(std::abs(trianglesArea(polygon[0], indices) - expectedArea) / expectedArea, 1e-12);
+}
+
+// a rectangle with k small triangular holes, each one step right and down from the previous; every
+// hole adds a level of nested splits, which are now queued instead of recursed into
+TEST(EarcutBasicTest, NestedSplits) {
+    const int k = 600;
+    using Point = std::pair<double, double>;
+    mapbox::fixtures::Polygon<Point> polygon{{{-1, -k}, {2 * k + 1, -k}, {2 * k + 1, 7}, {-1, 7}}};
+    std::vector<Point> verts(polygon[0].begin(), polygon[0].end());
+    for (int i = 0; i < k; i++) {
+        polygon.push_back({{1 + 2 * i, -i}, {2 * i, 6 - i}, {2 + 2 * i, 6 - i}});
+        verts.insert(verts.end(), polygon.back().begin(), polygon.back().end());
+    }
+    const auto indices = mapbox::earcut<uint32_t>(polygon);
+    EXPECT_EQ(indices.size() / 3, 3002u);
+    EXPECT_EQ(trianglesArea(verts, indices), polygonArea(polygon));
 }
 
 // The old codegen picked short/int/double per fixture to exercise the templates for integer
@@ -245,6 +285,13 @@ TEST(EarcutRefine, ImprovesBadQuadDiagonal) {
 
     EXPECT_EQ(triangles, (std::vector<uint32_t>{2, 3, 1, 3, 0, 1}));
     EXPECT_LT(after, before * 0.7);
+}
+
+TEST(EarcutRefine, ImprovesClockwiseQuadDiagonalKeepingWinding) {
+    std::vector<RefinePoint> verts{{0, 0}, {3, 0}, {10, 1}, {0, 2}};
+    std::vector<uint32_t> triangles{2, 0, 3, 2, 1, 0};
+    mapbox::refine(triangles, verts);
+    EXPECT_EQ(triangles, (std::vector<uint32_t>{1, 0, 3, 2, 1, 3}));
 }
 
 TEST(EarcutRefine, LeavesGoodQuadDiagonalAlone) {

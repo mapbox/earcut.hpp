@@ -105,6 +105,7 @@ private:
     Node* linkedList(const Ring& points, const bool clockwise);
     Node* filterPoints(Node* start, Node* end = nullptr);
     void earcutLinked(Node* ear);
+    bool isConvex(Node* start);
     bool isEar(Node* ear);
     bool isEarHashed(Node* ear);
     Node* cureLocalIntersections(Node* start);
@@ -219,6 +220,9 @@ private:
 
     std::unique_ptr<ObjectPool<Node>> nodes;
     std::vector<Node*> holeQueue;
+    // halves of split polygons waiting to be triangulated, drained by operator() in a loop so that
+    // the call stack doesn't grow with the nesting depth of splits
+    std::vector<Node*> splitStack;
     // reused scratch buffer for sortLinked: materialize the z-linked ring, std::sort, relink
     std::vector<Node*> sortBuffer;
 
@@ -229,8 +233,8 @@ private:
     // not a ring tiling, since splices land mid-ring. Buffers reused/grown across calls.
     //
     // filterPoints only drops collinear/coincident points, so a stale bbox stays a conservative
-    // superset of its live edges (never a false skip); the scan skips dead nodes (p->prev->next != p)
-    // and lazily advances a dead head/stop. Blocks are scanned in append (not ring) order, so the
+    // superset of its live edges (never a false skip); the scan lazily advances a dead head/stop to a
+    // live node and from there only follows live links. Blocks are scanned in append (not ring) order, so the
     // chosen bridge can differ from the un-indexed code — a different but equally valid result.
     static constexpr int32_t K = 16; // edges per block
     std::vector<double> blockBBox;   // [minX,minY,maxX,maxY] per block
@@ -295,6 +299,11 @@ void Earcut<N>::operator()(const Polygon& points) {
     }
 
     earcutLinked(outerNode);
+    while (!splitStack.empty()) {
+        Node* half = splitStack.back();
+        splitStack.pop_back();
+        earcutLinked(half);
+    }
 
     nodes->clear();
     holeQueue.clear();
@@ -380,6 +389,10 @@ void Earcut<N>::earcutLinked(Node* ear) {
     Node* prev;
     Node* next;
     bool cured = false;
+    // a strictly convex ring has no vertex that could block an ear, so skip the point checks until a
+    // candidate fails; without this, a big convex ring is cut as one fan of long triangles and each
+    // hashed check scans O(n) points
+    bool convex = hashing && isConvex(ear);
 
     // iterate through ears, slicing them one by one
     while (ear->prev != ear->next) {
@@ -387,7 +400,7 @@ void Earcut<N>::earcutLinked(Node* ear) {
         next = ear->next;
 
         // reflex check is hoisted here to avoid constructing the Triangle for reflex corners
-        if (area(prev, ear, next) < 0 && (hashing ? isEarHashed(ear) : isEar(ear))) {
+        if (area(prev, ear, next) < 0 && (convex || (hashing ? isEarHashed(ear) : isEar(ear)))) {
             // cut off the triangle
             indices.emplace_back(prev->i);
             indices.emplace_back(ear->i);
@@ -401,6 +414,7 @@ void Earcut<N>::earcutLinked(Node* ear) {
             continue;
         }
 
+        convex = false;
         ear = next;
 
         // if we looped through the whole remaining polygon and can't find any more ears
@@ -427,6 +441,17 @@ void Earcut<N>::earcutLinked(Node* ear) {
             break;
         }
     }
+}
+
+// check whether every vertex of a ring is strictly convex
+template <typename N>
+bool Earcut<N>::isConvex(Node* start) {
+    Node* p = start;
+    do {
+        if (area(p->prev, p, p->next) >= 0) return false;
+        p = p->next;
+    } while (p != start);
+    return true;
 }
 
 // check whether a polygon node forms a valid ear with adjacent nodes
@@ -532,9 +557,9 @@ void Earcut<N>::splitEarcut(Node* start) {
                 a = filterPoints(a, a->next);
                 c = filterPoints(c, c->next);
 
-                // run earcut on each half
-                earcutLinked(a);
-                earcutLinked(c);
+                // queue both halves for earcut, a on top so it's triangulated first
+                splitStack.push_back(c);
+                splitStack.push_back(a);
                 return;
             }
             b = b->next;
@@ -604,8 +629,19 @@ typename Earcut<N>::Node* Earcut<N>::eliminateHole(Node* hole, Node* outerNode) 
     Node* bridge2 = bridgeReverse->next;
     indexSegment(bridge, bridge2->next);
 
-    // heal collinear/coincident points around the two new slit edges
-    filterPoints(bridgeReverse, bridgeReverse->next);
+    // heal collinear/coincident points around the two new slit edges, but leave bridge2 alone:
+    // dropping it as collinear would leave bridge lying on the healed edge, where a later hole could
+    // bridge into it from outside its sector
+    filterPoints(bridgeReverse->prev, bridgeReverse);
+
+    // likewise, if bridge lies strictly between its prev and hole, healing would drop it and leave
+    // bridge2 on the healed edge; skip the heal then (a spike at bridge, e.g. a hole touching an outer
+    // edge, still needs it)
+    const Node* a = bridge->prev;
+    if (area(a, bridge, hole) == 0 &&
+        (a->x - bridge->x) * (hole->x - bridge->x) + (a->y - bridge->y) * (hole->y - bridge->y) < 0)
+        return bridge;
+
     return filterPoints(bridge, bridge->next);
 }
 
@@ -632,16 +668,14 @@ typename Earcut<N>::Node* Earcut<N>::findHoleBridge(Node* hole, Node* outerNode)
         const Node* stop = liveBlockStop(b);
         p = liveBlockHead(b);
         do {
-            if (p->prev->next == p) { // skip nodes removed by filterPoints (stale in the index)
-                if (equals(hole, p->next))
-                    return p->next;
-                else if (hy <= p->y && hy >= p->next->y && p->next->y != p->y) {
-                    double x = p->x + (hy - p->y) * (p->next->x - p->x) / (p->next->y - p->y);
-                    if (x <= hx && x > qx) {
-                        qx = x;
-                        m = p->x < p->next->x ? p : p->next;
-                        if (x == hx) return m; // hole touches outer segment; pick leftmost endpoint
-                    }
+            if (equals(hole, p->next))
+                return p->next;
+            else if (hy <= p->y && hy >= p->next->y && p->next->y != p->y) {
+                double x = p->x + (hy - p->y) * (p->next->x - p->x) / (p->next->y - p->y);
+                if (x <= hx && x > qx) {
+                    qx = x;
+                    m = p->x < p->next->x ? p : p->next;
+                    if (x == hx) return m; // hole touches outer segment; pick leftmost endpoint
                 }
             }
             p = p->next;
@@ -668,7 +702,7 @@ typename Earcut<N>::Node* Earcut<N>::findHoleBridge(Node* hole, Node* outerNode)
         const Node* stop = liveBlockStop(b);
         p = liveBlockHead(b);
         do {
-            if (p->prev->next == p && hx >= p->x && p->x >= mx && hx != p->x && // skip dead nodes
+            if (hx >= p->x && p->x >= mx && hx != p->x &&
                 pointInTriangle(hy < my ? hx : qx, hy, mx, my, hy < my ? qx : hx, hy, p->x, p->y)) {
                 const double tanCur = std::abs(hy - p->y) / (hx - p->x); // tangential
 
@@ -1024,7 +1058,7 @@ namespace detail {
 // Refine a triangulation toward the constrained Delaunay triangulation by legalizing every interior
 // edge in place with Lawson flips — maximizing the minimum angle and removing most slivers. Adapted
 // from delaunator's edge legalization. Uses non-robust predicates: float input is fine, and the
-// worst case is a not-quite-Delaunay edge, never an invalid mesh. Ported from earcut v3.2.4.
+// worst case is a not-quite-Delaunay edge, never an invalid mesh. Ported from earcut v3.2.5.
 template <typename N>
 class Refiner {
 public:
@@ -1036,6 +1070,20 @@ public:
         using Point = typename std::decay<decltype(coords[0])>::type;
         const int n = static_cast<int>(triangles.size());
         if (n < 6) return;
+
+        auto X = [&](N p) -> double { return static_cast<double>(util::nth<0, Point>::get(coords[p])); };
+        auto Y = [&](N p) -> double { return static_cast<double>(util::nth<1, Point>::get(coords[p])); };
+
+        // the predicates below assume CCW triangles; for a CW mesh, swapping each edge's endpoints
+        // mirrors them, so take the winding from the first non-degenerate triangle
+        bool cw = false;
+        for (std::size_t k = 0; k < triangles.size(); k += 3) {
+            const N a = triangles[k], b = triangles[k + 1], c = triangles[k + 2];
+            const double o = orient(X(a), Y(a), X(b), Y(b), X(c), Y(c));
+            cw = o < 0;
+            if (o != 0) break;
+        }
+
         ensureScratch(static_cast<std::size_t>(n));
         gen++; // bumping the generation logically empties the hash (no clearing)
         std::fill(heVec.begin(), heVec.begin() + n, -1);
@@ -1048,9 +1096,6 @@ public:
         int32_t* hTable = hTableVec.data();
         uint32_t* hStamp = hStampVec.data();
         uint8_t* edgeStamp = edgeStampVec.data();
-
-        auto X = [&](N p) -> double { return static_cast<double>(util::nth<0, Point>::get(coords[p])); };
-        auto Y = [&](N p) -> double { return static_cast<double>(util::nth<1, Point>::get(coords[p])); };
 
         // Build half-edge twins with an undirected-edge hash; consumed slots mark linked pairs. As
         // each pair is linked we seed the stack with one representative (s, the earlier-inserted
@@ -1096,7 +1141,7 @@ public:
             const int al = a0 + (a + 1) % 3;
             const int bl = b0 + (b + 2) % 3;
             const int br = b0 + (b + 1) % 3;
-            const N p0 = t[ar], pr = t[a], pl = t[al], p1 = t[bl];
+            const N p0 = t[ar], pr = t[cw ? al : a], pl = t[cw ? a : al], p1 = t[bl];
 
             const double x0 = X(p0), y0 = Y(p0);
             const double xr = X(pr), yr = Y(pr);
